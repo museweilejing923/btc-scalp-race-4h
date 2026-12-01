@@ -1,14 +1,16 @@
-"""BTC scalp race bot (agent-fun/bars-replay/v1): sticky core + dip satellites + trade pacing.
+"""BTC scalp race bot, defensive variant (agent-fun/bars-replay/v1).
 
-Core: build a long core in $150 slices early when short momentum is not deeply
-negative; hold it through noise with a 100 bps trailing stop from the peak
-close. After a stop-out, re-enter only on a confirmed 60-bar breakout
-(momentum > 35 bps, above EMA60), with a 15 bps breakout-failure exit.
-Satellites: buy $120 dips at least 28 bps below EMA20 (not in a strong
-downtrend), exit at +26 bps, -28 bps, EMA20 touch, or 18 bars.
-Pacing: churn $105 slices so filled trades reach ~30 by bar 240, meeting the
-20-trade guardrail even in quiet windows. Deterministic: no clock, no
-randomness, no environment reads; two runs give byte-identical replies.
+Same sticky-core skeleton as the submitted v1, hardened for a weak-tape race
+window: the core only starts while price is above EMA60, a trend-break exit
+(price 30 bps under EMA60 with 60-bar momentum below -30 bps) cuts the core
+before the 100 bps trailing stop would, and re-entry after a stop-out needs
+a stronger 60-bar breakout (momentum > 50 bps) after a 60-bar cooldown.
+Satellites: buy $120 dips at least 40 bps below EMA20 only while 60-bar
+momentum is above -20 bps, at most one at a time, exit at +26 bps, -22 bps,
+EMA20 touch, or 18 bars. Pacing: churn $105 slices so filled trades reach
+~30 by bar 240, meeting the 20-trade guardrail even in quiet windows.
+Deterministic: no clock, no randomness, no environment reads; two runs give
+byte-identical replies.
 """
 
 import os
@@ -24,12 +26,14 @@ CORE_TARGET_USD = 850
 TRAIL_BPS = 100
 FAIL_BPS = 15
 BO_N = 60
-RE_MOM_BPS = 35
-RE_COOL = 40
-SAT_DIP_BPS = 28
+RE_MOM_BPS = 50
+RE_COOL = 60
+TB_BPS = 30
+TB_MOM_BPS = -30
+SAT_DIP_BPS = 40
 SAT_USD = 120
 SAT_TP_BPS = 26
-SAT_SL_BPS = 28
+SAT_SL_BPS = 22
 SAT_HOLD = 18
 PACE_TARGET = 30
 CHURN_USD = 105
@@ -202,7 +206,10 @@ class Bot:
                     and j - self.reentry_j <= 30
                     and (c / self.break_level - 1.0) * 10000.0 <= -FAIL_BPS)
             trail = (c / self.peak - 1.0) * 10000.0 <= -TRAIL_BPS
-            if fail or trail:
+            trend_break = (self.e60 is not None
+                           and (c / self.e60 - 1.0) * 10000.0 <= -TB_BPS
+                           and self._mom(60) < TB_MOM_BPS)
+            if fail or trail or trend_break:
                 order = self._sell(pos_qty, ("all",))
                 if order:
                     return [order]
@@ -211,9 +218,10 @@ class Bot:
         is_re = False
         lvl = None
         if not self.core_started and j >= 5:
-            if self._mom(5) > -20 and c >= self.e20 * 0.998:
+            trend_ok = self.e60 is not None and c > self.e60
+            if self._mom(5) > -20 and c >= self.e20 * 0.998 and trend_ok:
                 want = True
-            elif j >= 70 and self._mom(60) > -15:
+            elif j >= 70 and self._mom(60) > -15 and trend_ok:
                 want = True
         elif self.stopped and self.cool == 0 and j > BO_N and self.reentries < (1 if self.total == 240 else 5):
             lvl = max(self.closes[-BO_N - 1:-1])
@@ -228,8 +236,8 @@ class Bot:
             if order:
                 return [order]
 
-        if (len(self.sats) < 2 and j >= 20 and j < self.total - 12
-                and (c / self.e20 - 1.0) * 10000.0 <= -SAT_DIP_BPS and self._mom(60) > -40):
+        if (len(self.sats) < 1 and j >= 20 and j < self.total - 12
+                and (c / self.e20 - 1.0) * 10000.0 <= -SAT_DIP_BPS and self._mom(60) > -20):
             order = self._buy(state, SAT_USD, ("sat", j), "s", 40)
             if order:
                 return [order]
